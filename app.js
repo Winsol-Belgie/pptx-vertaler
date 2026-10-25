@@ -309,7 +309,7 @@ function handlePptxFile(file) {
   resetTranslation();
   currentFile = null;
   setFileLabel('fname', file.name);
-  if (!/\.pptx$/i.test(file.name)) {
+  if (!/\.(pptx|idml)$/i.test(file.name)) {
     setStatus(fileStatus, t('onlyPptx'), 'err');
     updateTranslateBtn();
     return;
@@ -320,6 +320,8 @@ function handlePptxFile(file) {
     return;
   }
   currentFile = file;
+  // Sprekersnotities bestaan enkel in PowerPoint.
+  $('includeNotes').disabled = isIdmlFile(file.name);
   setStatus(fileStatus, t('fileReady', { size: (file.size / 1048576).toFixed(1) }));
   // Taal uit de bestandsnaam afleiden (bv. "..._NL.pptx").
   const m = file.name.match(/[_\- ](NL|FR|DE|EN|ES|IT)(?=[_\- .])/i);
@@ -472,10 +474,15 @@ function paragraphSegments(p) {
   for (const c of p.childNodes) {
     if (c.nodeType !== 1 || c.namespaceURI !== NS_A) continue;
     if (c.localName === 'r' || c.localName === 'fld') {
-      const t = c.getElementsByTagNameNS(NS_A, 't')[0];
-      segs.push({ kind: c.localName, el: c, tEl: t || null, text: t ? t.textContent : '' });
+      const tEl = c.getElementsByTagNameNS(NS_A, 't')[0] || null;
+      segs.push({
+        kind: c.localName,
+        text: tEl ? tEl.textContent : '',
+        get: () => (tEl ? tEl.textContent : ''),
+        set: tEl ? (v) => { tEl.textContent = v; } : null,
+      });
     } else if (c.localName === 'br') {
-      segs.push({ kind: 'br', el: c, tEl: null, text: '\n' });
+      segs.push({ kind: 'br', text: '\n', get: () => '\n', set: null });
     }
   }
   return segs;
@@ -485,6 +492,241 @@ function isFixedSegment(seg) {
   // Wordt nooit vertaald: regeleindes, velden (dianummer, datum) en
   // segmenten zonder letters (spaties, tabs, symbolen, cijfers).
   return seg.kind !== 'r' || !LETTER_RE.test(seg.text);
+}
+
+// ============================================================
+// Gemeenschappelijk
+// ============================================================
+
+function isIdmlFile(name) {
+  return /\.idml$/i.test(name || '');
+}
+
+// Wat de AI niet hoeft te zien: zachte afbreekstreepjes (U+00AD) staan op een
+// plek die na vertaling toch niet meer klopt.
+function cleanForAi(text) {
+  return text.replace(/­/g, '');
+}
+
+// Plaatsaanduiding voor het rapport: "dia 5", "p. 4–5", "basispagina"…
+function locLabel(loc) {
+  if (!loc) return '';
+  if (loc.type === 'slide') return t('slideN', { n: loc.n });
+  if (loc.type === 'page') return t('pageN', { n: loc.n });
+  if (loc.type === 'master') return t('masterLbl');
+  if (loc.type === 'unplaced') return t('unplacedLbl');
+  return t('layoutLbl');
+}
+
+// ============================================================
+// PowerPoint (.pptx)
+// ============================================================
+
+async function collectPptx(zip, includeNotes) {
+  if (!zip.file('ppt/presentation.xml')) throw new Error(t('invalidPptx'));
+  const slides = await mapSlides(zip);
+  const parts = []; // {path, loc, order, kind, nonPh}
+  const seen = new Set();
+  const addPart = (path, loc, order, kind, nonPh) => {
+    if (!path || seen.has(path) || !zip.file(path)) return;
+    seen.add(path);
+    parts.push({ path, loc, order, kind, nonPh });
+  };
+  for (const s of slides) {
+    const loc = { type: 'slide', n: s.number };
+    addPart(s.path, loc, s.number, 'slide', false);
+    for (const d of s.diagrams) addPart(d, loc, s.number, 'diagram', false);
+    if (includeNotes && s.notes) addPart(s.notes, loc, s.number, 'notes', false);
+  }
+  // Zichtbare (niet-placeholder) tekst in de gebruikte lay-outs/masters.
+  const layouts = [...new Set(slides.map((s) => s.layout).filter(Boolean))];
+  for (const l of layouts) addPart(l, { type: 'layout' }, 9999, 'layout', true);
+  for (const l of layouts) {
+    const lrels = await readRels(zip, l);
+    const master = lrels.find((r) => r.target && /slideMaster\d+\.xml$/.test(r.target));
+    if (master) addPart(master.target, { type: 'layout' }, 9999, 'master', true);
+  }
+
+  const docs = new Map(); // path -> {doc, part, changed}
+  const paragraphs = [];
+  for (const part of parts) {
+    const doc = parseXml(await zip.file(part.path).async('string'));
+    docs.set(part.path, { doc, part, changed: false });
+    for (const p of collectParagraphs(doc, part.nonPh)) {
+      paragraphs.push({ segs: paragraphSegments(p), path: part.path, loc: part.loc, order: part.order });
+    }
+  }
+  return { format: 'pptx', docs, paragraphs, unitCount: slides.length };
+}
+
+// ============================================================
+// InDesign (.idml)
+// ============================================================
+// Een IDML is een zip met XML-bestanden. De tekst staat per "verhaal"
+// (doorlopende tekst over één of meer kaders) in Stories/Story_*.xml:
+//   <ParagraphStyleRange>            alineastijl
+//     <CharacterStyleRange>          tekenstijl (vet, kleur…) = één "run"
+//       <Content>tekst</Content>
+//       <Br/>                        einde van de alinea
+// Tabelcellen en voetnoten zijn eigen alinea's binnen het verhaal.
+// Notities (<Note>) en verwijderde tekst bij wijzigingen bijhouden worden
+// niet vertaald.
+
+const NS_IDPKG = 'http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging';
+const IDML_SKIP = new Set(['Note', 'Properties', 'StoryPreference', 'InCopyExportOption']);
+const IDML_NESTED = new Set(['Cell', 'Footnote']);
+
+function idmlSrcList(designmap, tag) {
+  return [...designmap.getElementsByTagNameNS(NS_IDPKG, tag)].map((e) => e.getAttribute('src')).filter(Boolean);
+}
+
+async function collectIdml(zip) {
+  if (!zip.file('designmap.xml')) throw new Error(t('invalidIdml'));
+  const designmap = parseXml(await zip.file('designmap.xml').async('string'));
+  const storyPaths = idmlSrcList(designmap, 'Story').filter((p) => zip.file(p));
+  const spreadPaths = idmlSrcList(designmap, 'Spread').filter((p) => zip.file(p));
+  const masterPaths = idmlSrcList(designmap, 'MasterSpread').filter((p) => zip.file(p));
+  const languages = [...designmap.getElementsByTagName('Language')].map((l) => ({
+    name: l.getAttribute('Name') || '',
+    primary: l.getAttribute('PrimaryLanguageName') || '',
+  }));
+
+  // Waar staat elk verhaal? (voor het rapport en de volgorde)
+  const storyLoc = new Map(); // storyId -> {loc, order}
+  let pageCount = 0;
+  for (let i = 0; i < spreadPaths.length; i++) {
+    const sd = parseXml(await zip.file(spreadPaths[i]).async('string'));
+    const names = [...sd.getElementsByTagName('Page')].map((p) => p.getAttribute('Name') || '');
+    pageCount += names.length;
+    const label = names.length > 1 ? `${names[0]}–${names[names.length - 1]}` : (names[0] || String(i + 1));
+    for (const tf of sd.getElementsByTagName('TextFrame')) {
+      const id = tf.getAttribute('ParentStory');
+      if (id && !storyLoc.has(id)) storyLoc.set(id, { loc: { type: 'page', n: label }, order: i });
+    }
+  }
+  for (const mp of masterPaths) {
+    const md = parseXml(await zip.file(mp).async('string'));
+    for (const tf of md.getElementsByTagName('TextFrame')) {
+      const id = tf.getAttribute('ParentStory');
+      if (id && !storyLoc.has(id)) storyLoc.set(id, { loc: { type: 'master' }, order: 8000 });
+    }
+  }
+
+  const docs = new Map();
+  const stories = []; // {path, doc, id}
+  for (const path of storyPaths) {
+    const doc = parseXml(await zip.file(path).async('string'));
+    const storyEl = doc.getElementsByTagName('Story')[0];
+    const id = storyEl ? storyEl.getAttribute('Self') : path;
+    docs.set(path, { doc, part: { path, kind: 'story' }, changed: false });
+    stories.push({ path, doc, id, storyEl });
+  }
+  // Verankerde kaders (een kader in de tekst van een ander verhaal) krijgen
+  // de plaats van dat verhaal.
+  for (let pass = 0; pass < 3; pass++) {
+    for (const s of stories) {
+      const own = storyLoc.get(s.id);
+      if (!own) continue;
+      for (const tf of s.doc.getElementsByTagName('TextFrame')) {
+        const id = tf.getAttribute('ParentStory');
+        if (id && !storyLoc.has(id)) storyLoc.set(id, own);
+      }
+    }
+  }
+
+  const paragraphs = [];
+  stories.forEach((s, idx) => {
+    if (!s.storyEl) return;
+    const where = storyLoc.get(s.id) || { loc: { type: 'unplaced' }, order: 9000 };
+    const order = where.order * 1000 + idx;
+    for (const segs of idmlParagraphs(s.storyEl)) {
+      paragraphs.push({ segs, path: s.path, loc: where.loc, order });
+    }
+  });
+
+  // Stijlen: nodig om de taal (woordafbreking, spelling) aan te passen.
+  if (zip.file('Resources/Styles.xml')) {
+    const doc = parseXml(await zip.file('Resources/Styles.xml').async('string'));
+    docs.set('Resources/Styles.xml', { doc, part: { path: 'Resources/Styles.xml', kind: 'styles' }, changed: false });
+  }
+
+  return { format: 'idml', docs, paragraphs, unitCount: pageCount, languages };
+}
+
+// Alinea's van één verhaal: lijsten van segmenten (tekstknopen in <Content>).
+function idmlParagraphs(root) {
+  const result = [];
+  const walk = (node, ctx) => {
+    for (const c of node.childNodes) {
+      if (c.nodeType !== 1) continue;
+      const name = c.localName;
+      if (IDML_SKIP.has(name)) continue;
+      if (name === 'Change' && c.getAttribute('ChangeType') === 'DeletedText') continue;
+      if (name === 'Br') {
+        if (ctx.segs.length) result.push(ctx.segs);
+        ctx.segs = [];
+        continue;
+      }
+      if (name === 'Content') {
+        for (const n of c.childNodes) {
+          if (n.nodeType === 3) {
+            ctx.segs.push({ kind: 'r', text: n.nodeValue, get: () => n.nodeValue, set: (v) => { n.nodeValue = v; } });
+          } else {
+            // Speciale tekens van InDesign (verwerkingsinstructies) blijven staan.
+            ctx.segs.push({ kind: 'pi', text: '', get: () => '', set: null });
+          }
+        }
+        continue;
+      }
+      if (IDML_NESTED.has(name)) {
+        const inner = { segs: [] };
+        walk(c, inner);
+        if (inner.segs.length) result.push(inner.segs);
+        continue;
+      }
+      walk(c, ctx);
+    }
+  };
+  const ctx = { segs: [] };
+  walk(root, ctx);
+  if (ctx.segs.length) result.push(ctx.segs);
+  return result;
+}
+
+// Taal van alinea- en tekenstijlen (en lokale opmaak) omzetten van de bron-
+// naar de doeltaal, met een taalnaam die in het document zelf voorkomt.
+const IDML_LANG_SRC = {
+  nl: /Dutch|\/nl_/i, fr: /French|\/fr_/i, de: /German|\/de_/i,
+  en: /English|\/en_/i, es: /Spanish|\/es_/i, it: /Italian|\/it_/i,
+};
+const IDML_LANG_PREF = {
+  nl: [/nl_NL_2005/i, /Dutch: 2005/i, /^\$ID\/Dutch$/i, /nl_NL/i, /Dutch/i],
+  fr: [/^\$ID\/French$/i, /fr_FR/i, /^\$ID\/French(?!: Canadian)/i],
+  de: [/de_DE_2006/i, /German: 2006/i, /German: Reformed/i, /de_DE/i, /^\$ID\/German(?!: Swiss)/i],
+  en: [/English: UK/i, /en_GB/i, /English/i],
+  es: [/Spanish: Castilian/i, /es_ES/i, /Spanish/i],
+  it: [/^\$ID\/Italian$/i, /it_IT/i, /Italian/i],
+};
+
+function setIdmlLanguage(source, src, tgt) {
+  let target = null;
+  for (const re of IDML_LANG_PREF[tgt]) {
+    const hit = source.languages.find((l) => re.test(l.name));
+    if (hit) { target = hit.name; break; }
+  }
+  if (!target) return { ok: false, changed: 0 };
+  let changed = 0;
+  for (const entry of source.docs.values()) {
+    for (const el of entry.doc.getElementsByTagName('*')) {
+      const v = el.getAttribute('AppliedLanguage');
+      if (v && v !== target && IDML_LANG_SRC[src].test(v)) {
+        el.setAttribute('AppliedLanguage', target);
+        entry.changed = true;
+        changed++;
+      }
+    }
+  }
+  return { ok: true, changed, target };
 }
 
 // ============================================================
@@ -512,59 +754,33 @@ async function runTranslation() {
   try {
     // --- 1. Uitpakken en alinea's verzamelen ---
     setStatus(status, t('unpacking'));
+    const isIdml = isIdmlFile(currentFile.name);
     const zip = await JSZip.loadAsync(currentFile);
-    if (!zip.file('ppt/presentation.xml')) throw new Error(t('invalidPptx'));
-    const slides = await mapSlides(zip);
+    const source = isIdml ? await collectIdml(zip) : await collectPptx(zip, includeNotes);
+    const { docs, paragraphs } = source;
 
-    // Onderdelen die we behandelen, met het dianummer voor het rapport.
-    const parts = []; // {path, slide, kind, nonPh}
-    const seen = new Set();
-    const addPart = (path, slide, kind, nonPh) => {
-      if (!path || seen.has(path) || !zip.file(path)) return;
-      seen.add(path);
-      parts.push({ path, slide, kind, nonPh });
-    };
-    for (const s of slides) {
-      addPart(s.path, s.number, 'slide', false);
-      for (const d of s.diagrams) addPart(d, s.number, 'diagram', false);
-      if (includeNotes && s.notes) addPart(s.notes, s.number, 'notes', false);
-    }
-    // Zichtbare (niet-placeholder) tekst in de gebruikte lay-outs/masters.
-    const layouts = [...new Set(slides.map((s) => s.layout).filter(Boolean))];
-    for (const l of layouts) addPart(l, null, 'layout', true);
-    for (const l of layouts) {
-      const lrels = await readRels(zip, l);
-      const master = lrels.find((r) => r.target && /slideMaster\d+\.xml$/.test(r.target));
-      if (master) addPart(master.target, null, 'master', true);
-    }
-
-    const docs = new Map(); // path -> {doc, part, changed}
-    const unique = new Map(); // key -> {id, segs(texts), fixed(bool[]), occurrences:[{segs(objs), part}], slide}
+    const unique = new Map(); // key -> {id, texts, fixed, sendTexts, occurrences:[{segs, path}], loc, order}
     let totalChars = 0;
     let paraCount = 0;
-
-    for (const part of parts) {
-      const doc = parseXml(await zip.file(part.path).async('string'));
-      docs.set(part.path, { doc, part, changed: false });
-      for (const p of collectParagraphs(doc, part.nonPh)) {
-        const segs = paragraphSegments(p);
-        if (!segs.some((s) => !isFixedSegment(s))) continue;
-        const texts = segs.map((s) => s.text);
-        const key = JSON.stringify(texts);
-        paraCount++;
-        if (!unique.has(key)) {
-          unique.set(key, {
-            id: String(unique.size + 1),
-            texts,
-            fixed: segs.map(isFixedSegment),
-            sendTexts: encodeSymbols(texts),
-            occurrences: [],
-            slide: part.slide,
-          });
-          totalChars += texts.join('').length;
-        }
-        unique.get(key).occurrences.push({ segs, path: part.path });
+    for (const para of paragraphs) {
+      const segs = para.segs;
+      if (!segs.some((x) => !isFixedSegment(x))) continue;
+      const texts = segs.map((x) => x.text);
+      const key = JSON.stringify(texts);
+      paraCount++;
+      if (!unique.has(key)) {
+        unique.set(key, {
+          id: String(unique.size + 1),
+          texts,
+          fixed: segs.map(isFixedSegment),
+          sendTexts: encodeSymbols(texts.map(cleanForAi)),
+          occurrences: [],
+          loc: para.loc,
+          order: para.order,
+        });
+        totalChars += texts.join('').length;
       }
+      unique.get(key).occurrences.push({ segs, path: para.path });
     }
 
     if (!unique.size) throw new Error(t('noText'));
@@ -573,7 +789,7 @@ async function runTranslation() {
     }
 
     // --- 2. In delen naar de Worker sturen ---
-    const items = [...unique.values()].sort((a, b) => (a.slide ?? 9999) - (b.slide ?? 9999));
+    const items = [...unique.values()].sort((a, b) => a.order - b.order);
     const batches = makeBatches(items);
     setStatus(status, t('batchesDone', { done: 0, total: batches.length }));
     const results = new Map(); // id -> segs
@@ -640,8 +856,8 @@ async function runTranslation() {
       if (!out) continue;
       for (const occ of it.occurrences) {
         occ.segs.forEach((seg, i) => {
-          if (seg.kind === 'r' && seg.tEl && seg.tEl.textContent !== out[i]) {
-            seg.tEl.textContent = out[i];
+          if (seg.kind === 'r' && seg.set && seg.get() !== out[i]) {
+            seg.set(out[i]);
             docs.get(occ.path).changed = true;
           }
         });
@@ -649,14 +865,18 @@ async function runTranslation() {
       const before = it.texts.join('');
       const after = out.join('');
       if (after.length > before.length * 1.15 && after.length - before.length >= 8) {
-        report.longer.push({ slide: it.slide, before, after });
+        report.longer.push({ loc: it.loc, before, after });
       }
     }
 
-    // Taalcode van de tekst aanpassen (spellingcontrole in PowerPoint).
-    for (const { doc, part } of docs.values()) {
-      if (part.kind === 'layout' || part.kind === 'master') continue;
-      if (setLanguage(doc, src, tgtTag)) docs.get(part.path).changed = true;
+    // Taalcode van de tekst aanpassen (spellingcontrole en woordafbreking).
+    if (isIdml) {
+      report.idmlLanguage = setIdmlLanguage(source, src, tgt);
+    } else {
+      for (const { doc, part } of docs.values()) {
+        if (part.kind === 'layout' || part.kind === 'master') continue;
+        if (setLanguage(doc, src, tgtTag)) docs.get(part.path).changed = true;
+      }
     }
 
     // --- 4. Opnieuw inpakken (zelfde volgorde, enkel gewijzigde onderdelen) ---
@@ -664,17 +884,23 @@ async function runTranslation() {
     for (const [path, entry] of docs) {
       if (entry.changed) zip.file(path, serializeXml(entry.doc), { createFolders: false });
     }
+    if (isIdml && zip.file('mimetype')) {
+      // IDML-eis: "mimetype" blijft het eerste bestand en wordt niet gecomprimeerd.
+      zip.file('mimetype', await zip.file('mimetype').async('string'), { compression: 'STORE', createFolders: false });
+    }
     resultBlob = await zip.generateAsync({
       type: 'blob',
       compression: 'DEFLATE',
       compressionOptions: { level: 6 },
-      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      mimeType: isIdml
+        ? 'application/vnd.adobe.indesign-idml-package'
+        : 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     });
     resultName = outputName(currentFile.name, src, tgt);
 
     // --- 5. Rapport ---
     const glossaryCheck = checkGlossary(items, results, glossaryTerms, report);
-    lastResult = { fileName: currentFile.name, slideCount: slides.length, paraCount, usage, report, glossaryCheck, src, tgt, includeNotes };
+    lastResult = { fileName: currentFile.name, format: isIdml ? 'idml' : 'pptx', unitCount: source.unitCount, paraCount, usage, report, glossaryCheck, src, tgt, includeNotes };
     renderResult(lastResult, true);
     setStatus(status, t('done'), 'ok');
   } catch (err) {
@@ -727,7 +953,7 @@ async function translateBatch(batch, src, tgt) {
     mode: 'translate',
     source: src,
     target: tgt,
-    items: batch.map((it) => ({ id: it.id, slide: it.slide ?? '', segs: it.sendTexts })),
+    items: batch.map((it) => ({ id: it.id, slide: locLabel(it.loc), segs: it.sendTexts })),
   };
   let lastErr = null;
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -767,7 +993,7 @@ function finalizeSegments(it, segs, report) {
   const orig = it.texts;
   SYMBOL_LOOKUP = new Map((orig.join('').match(PUA_RE) || []).map((ch, i) => [i + 1, ch]));
   if (!Array.isArray(segs) || !segs.some((s) => String(s || '').trim())) {
-    report.untranslated.push({ slide: it.slide, before: orig.join('') });
+    report.untranslated.push({ loc: it.loc, before: orig.join('') });
     return null;
   }
   let out;
@@ -780,14 +1006,14 @@ function finalizeSegments(it, segs, report) {
     const textual = segs.map((s) => String(s ?? '')).join(' ').replace(PUA_RE, '').replace(SYM_TOKEN_RE, '');
     const first = it.fixed.indexOf(false);
     out = orig.map((o, i) => (it.fixed[i] ? o : i === first ? keepEdges(o, textual.replace(/\s+/g, ' ').trim()) : ''));
-    report.simplified.push({ slide: it.slide, before: orig.join(''), after: out.join('') });
+    report.simplified.push({ loc: it.loc, before: orig.join(''), after: out.join('') });
   }
   // Symbool-tekens (pijltjes, vinkjes uit Wingdings) terugzetten. De AI kreeg
   // ze als plaatshouders ⟦S1⟧, ⟦S2⟧… omdat ze die tekens zelf niet goed
   // overneemt. Ontbreekt een plaatshouder toch, dan zetten we het symbool
   // terug op dezelfde plek (vooraan of achteraan het segment); enkel als dat
   // niet kan, blijft het originele segment staan.
-  out = out.map((s, i) => restoreSymbols(orig[i], s, () => report.symbols.push({ slide: it.slide, before: orig.join('') })));
+  out = out.map((s, i) => restoreSymbols(orig[i], s, () => report.symbols.push({ loc: it.loc, before: orig.join('') })));
   return out;
 }
 
@@ -849,10 +1075,11 @@ function setLanguage(doc, src, tgtTag) {
 }
 
 function outputName(name, src, tgt) {
-  const base = name.replace(/\.pptx$/i, '');
+  const ext = (name.match(/\.(pptx|idml)$/i) || ['.pptx'])[0];
+  const base = name.slice(0, name.length - ext.length);
   const re = new RegExp(`([_\\- ])${LANGS[src].code}$`, 'i');
   const out = re.test(base) ? base.replace(re, `$1${LANGS[tgt].code}`) : `${base}_${LANGS[tgt].code}`;
-  return out + '.pptx';
+  return out + ext.toLowerCase();
 }
 
 // Controleert of elke woordenlijst-term die in de brontekst voorkomt, ook in
@@ -875,7 +1102,7 @@ function checkGlossary(items, results, terms, report) {
       found++;
       const after = out.join('').toLowerCase();
       if (after.includes(t) || after.includes(tStem)) ok++;
-      else missing.push({ slide: it.slide, src, tgt, after: out.join('') });
+      else missing.push({ loc: it.loc, src, tgt, after: out.join('') });
     }
     if (found) applied.push({ src, tgt, found, ok });
   }
@@ -885,9 +1112,10 @@ function checkGlossary(items, results, terms, report) {
 
 function renderResult(r, scroll) {
   const card = $('resultCard');
-  $('resultSub').textContent = t('resultSub', { file: r.fileName, src: langLabel(r.src), tgt: langLabel(r.tgt) });
+  const idml = r.format === 'idml';
+  $('resultSub').textContent = t(idml ? 'resultSubIdml' : 'resultSub', { file: r.fileName, src: langLabel(r.src), tgt: langLabel(r.tgt) });
   $('resultStats').innerHTML = [
-    [r.slideCount, t('statSlides')],
+    [r.unitCount, t(idml ? 'statPages' : 'statSlides')],
     [r.paraCount, t('statParas')],
     [r.glossaryCheck.length, t('statTerms')],
     [Math.round((r.usage.inputTokens + r.usage.outputTokens) / 1000) + 'K', t('statTokens')],
@@ -896,7 +1124,7 @@ function renderResult(r, scroll) {
   const rep = r.report;
   // Symbool-tekens (Wingdings-pijltjes) zijn buiten PowerPoint onleesbaar.
   const show = (txt) => esc(String(txt).replace(PUA_RE, '').replace(/\s+/g, ' ').trim());
-  const slideLbl = (n) => esc(n ? t('slideN', { n }) : t('layoutLbl'));
+  const slideLbl = (loc) => esc(locLabel(loc));
   const title = (key) => `<h3 class="part-subtitle">${esc(t(key))}</h3>`;
   const sub = (key) => `<p class="part-sub">${esc(t(key))}</p>`;
   const list = (rows, render) => (rows.length
@@ -904,23 +1132,27 @@ function renderResult(r, scroll) {
     : `<p class="report-empty">${esc(t('none'))}</p>`);
   let html = '';
 
-  html += title('repLongerTitle') + sub('repLongerSub');
-  html += list(rep.longer, (x) => `<li><span class="ranked-cat">${slideLbl(x.slide)}</span><span class="txt">${show(x.after)}<div class="orig">${show(x.before)}</div></span><span class="pill issue">+${Math.round((x.after.length / x.before.length - 1) * 100)}%</span></li>`);
+  if (idml) {
+    html += `<div class="info-banner">${esc(t('idmlNextSteps'))}</div>`;
+    if (rep.idmlLanguage && !rep.idmlLanguage.ok) html += `<div class="info-banner">${esc(t('idmlLangMissing'))}</div>`;
+  }
+  html += title('repLongerTitle') + sub(idml ? 'repLongerSubIdml' : 'repLongerSub');
+  html += list(rep.longer, (x) => `<li><span class="ranked-cat">${slideLbl(x.loc)}</span><span class="txt">${show(x.after)}<div class="orig">${show(x.before)}</div></span><span class="pill issue">+${Math.round((x.after.length / x.before.length - 1) * 100)}%</span></li>`);
 
   if (rep.glossaryMissing && rep.glossaryMissing.length) {
     html += title('repGlossTitle');
-    html += list(rep.glossaryMissing, (x) => `<li><span class="ranked-cat">${slideLbl(x.slide)}</span><span class="txt">${show(x.after)}<div class="orig">${esc(t('repExpected', { src: x.src, tgt: x.tgt }))}</div></span><span class="pill issue">${esc(t('pillTerm'))}</span></li>`);
+    html += list(rep.glossaryMissing, (x) => `<li><span class="ranked-cat">${slideLbl(x.loc)}</span><span class="txt">${show(x.after)}<div class="orig">${esc(t('repExpected', { src: x.src, tgt: x.tgt }))}</div></span><span class="pill issue">${esc(t('pillTerm'))}</span></li>`);
   }
 
   if (rep.simplified.length) {
     html += title('repSimplTitle') + sub('repSimplSub');
-    html += list(rep.simplified, (x) => `<li><span class="ranked-cat">${slideLbl(x.slide)}</span><span class="txt">${show(x.after)}<div class="orig">${show(x.before)}</div></span></li>`);
+    html += list(rep.simplified, (x) => `<li><span class="ranked-cat">${slideLbl(x.loc)}</span><span class="txt">${show(x.after)}<div class="orig">${show(x.before)}</div></span></li>`);
   }
 
   const notDone = rep.untranslated.concat(rep.symbols);
   if (notDone.length) {
     html += title('repNotTitle') + sub('repNotSub');
-    html += list(notDone, (x) => `<li><span class="ranked-cat">${slideLbl(x.slide)}</span><span class="txt">${show(x.before)}</span><span class="pill negative">${esc(t('pillOriginal'))}</span></li>`);
+    html += list(notDone, (x) => `<li><span class="ranked-cat">${slideLbl(x.loc)}</span><span class="txt">${show(x.before)}</span><span class="pill negative">${esc(t('pillOriginal'))}</span></li>`);
   }
 
   if (r.glossaryCheck.length) {
@@ -929,7 +1161,7 @@ function renderResult(r, scroll) {
       .map((g) => `<span class="term-chip">${esc(g.src)} → ${esc(g.tgt)}</span>`).join('') + '</div>';
   }
 
-  html += title('repSkippedTitle') + sub(r.includeNotes ? 'repSkippedNotes' : 'repSkippedNoNotes');
+  html += title('repSkippedTitle') + sub(idml ? 'repSkippedIdml' : (r.includeNotes ? 'repSkippedNotes' : 'repSkippedNoNotes'));
 
   $('reportBody').innerHTML = html;
   card.style.display = 'block';

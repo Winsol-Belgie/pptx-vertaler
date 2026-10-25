@@ -9,3 +9,7 @@ node_modules/
 
 # Documentatie (bevat account- en beveiligingsinfo) niet online
 README.md
+
+# Brochures / InDesign-bestanden niet online
+*.idml
+*.indd

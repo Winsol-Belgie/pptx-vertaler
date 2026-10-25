@@ -69,9 +69,9 @@ const TRANSLATE_TOOL = {
 
 function systemPrompt() {
   return [
-    'You translate the text of a PowerPoint presentation for Winsol, a Belgian manufacturer of sun protection (screens, roller shutters, awnings, pergolas, windows and doors).',
+    'You translate the text of a PowerPoint presentation or an InDesign brochure for Winsol, a Belgian manufacturer of sun protection (screens, roller shutters, awnings, pergolas, windows and doors).',
     '',
-    'INPUT: a list of items in slide order. Each item is ONE paragraph, split into "segs" (text runs). Every run carries its own formatting (bold, colour, underline, hyperlink...).',
+    'INPUT: a list of items in document order. Each item is ONE paragraph, split into "segs" (text runs). Every run carries its own formatting (bold, colour, underline, hyperlink...).',
     '',
     'OUTPUT RULES — follow strictly:',
     '1. Return every item id exactly once, through the return_translations tool.',
@@ -80,8 +80,9 @@ function systemPrompt() {
     '4. Text that is already in the target language, or that is a name/code, is returned unchanged.',
     '5. The GLOSSARY is binding: when a glossary source term occurs (also inside a compound word, a plural or another inflection), use the glossary target term, adapted to the grammar (plural, compound). Do not translate glossary terms any other way.',
     '6. The slide layout cannot change. Keep each translation as short as the original or shorter; never exceed the original length by more than 10% when a shorter correct phrasing exists. Prefer concise, natural presentation style (titles stay titles, bullets stay bullets).',
-    '7. Use the other items for context (same slide = same topic). Keep terminology consistent across the whole presentation.',
-    '8. Do not add explanations, quotes or notes. Only the translated text.',
+    '7. Use the other items for context (same slide or page = same topic). Keep terminology consistent across the whole presentation.',
+    '8. Keep tab characters and line-separator characters (U+2028) inside a segment. Use the typographic conventions of the target language (quotation marks, spaces before punctuation in French, decimal separators).',
+    '9. Do not add explanations, quotes or notes. Only the translated text.',
   ].join('\n');
 }
 
