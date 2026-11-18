@@ -240,6 +240,21 @@ function esc(s) {
 // ============================================================
 const sourceLang = $('sourceLang');
 const targetLang = $('targetLang');
+const providerSel = $('providerSel');
+const PROVIDER_KEY = 'pptxvertaler_provider';
+function fillProviderSelect() {
+  let keep = providerSel.value;
+  if (!keep) {
+    try { keep = localStorage.getItem(PROVIDER_KEY) || ''; } catch { keep = ''; }
+  }
+  providerSel.innerHTML = '';
+  providerSel.add(new Option(t('modelClaude'), 'claude'));
+  providerSel.add(new Option(t('modelGpt'), 'gpt'));
+  providerSel.value = keep === 'gpt' ? 'gpt' : 'claude';
+}
+providerSel.addEventListener('change', () => {
+  try { localStorage.setItem(PROVIDER_KEY, providerSel.value); } catch { /* opslag niet beschikbaar */ }
+});
 function fillLangSelects() {
   const keep = [sourceLang.value || 'nl', targetLang.value || 'en'];
   for (const sel of [sourceLang, targetLang]) {
@@ -250,6 +265,7 @@ function fillLangSelects() {
   targetLang.value = keep[1];
 }
 fillLangSelects();
+fillProviderSelect();
 let glossaryInfo = null;
 
 async function loadGlossaryInfo() {
@@ -338,6 +354,7 @@ function updateTranslateBtn() {
   const btn = $('translateBtn');
   const same = sourceLang.value === targetLang.value;
   btn.disabled = busy || !currentFile || same;
+  providerSel.disabled = busy;
   if (same && currentFile) setStatus($('translateStatus'), t('sameLang'), 'err');
   else if (!busy) setStatus($('translateStatus'), '');
 }
@@ -745,6 +762,8 @@ async function runTranslation() {
   const src = sourceLang.value;
   const tgt = targetLang.value;
   const includeNotes = $('includeNotes').checked;
+  const provider = providerSel.value === 'gpt' ? 'gpt' : 'claude';
+  let usedModel = '';
   const status = $('translateStatus');
   busy = true;
   updateTranslateBtn();
@@ -802,7 +821,7 @@ async function runTranslation() {
     const runBatch = async (batch) => {
       let r;
       try {
-        r = await translateBatch(batch, src, tgt);
+        r = await translateBatch(batch, src, tgt, provider);
       } catch (err) {
         if (err.authFailure) throw err;
         // Deze alinea's komen hieronder nog eens aan bod (tweede kans).
@@ -813,6 +832,7 @@ async function runTranslation() {
         return;
       }
       for (const t of r.translations) results.set(String(t.id), t.segs);
+      if (r.model) usedModel = r.model;
       usage.inputTokens += r.usage.inputTokens || 0;
       usage.outputTokens += r.usage.outputTokens || 0;
       for (const g of r.glossaryTerms || []) glossaryTerms.set(g.src, g.tgt);
@@ -831,7 +851,8 @@ async function runTranslation() {
       const rb = makeBatches(retry, 15);
       await runPool(rb, async (batch) => {
         try {
-          const r = await translateBatch(batch, src, tgt);
+          const r = await translateBatch(batch, src, tgt, provider);
+          if (r.model) usedModel = r.model;
           for (const t of r.translations) {
             const it = batch.find((b) => b.id === String(t.id));
             if (it && validTranslation(it, t.segs)) results.set(it.id, t.segs);
@@ -900,7 +921,7 @@ async function runTranslation() {
 
     // --- 5. Rapport ---
     const glossaryCheck = checkGlossary(items, results, glossaryTerms, report);
-    lastResult = { fileName: currentFile.name, format: isIdml ? 'idml' : 'pptx', unitCount: source.unitCount, paraCount, usage, report, glossaryCheck, src, tgt, includeNotes };
+    lastResult = { fileName: currentFile.name, format: isIdml ? 'idml' : 'pptx', unitCount: source.unitCount, paraCount, usage, report, glossaryCheck, src, tgt, includeNotes, provider, model: usedModel };
     renderResult(lastResult, true);
     setStatus(status, t('done'), 'ok');
   } catch (err) {
@@ -948,9 +969,10 @@ async function runPool(list, fn, size) {
   if (failure) throw failure;
 }
 
-async function translateBatch(batch, src, tgt) {
+async function translateBatch(batch, src, tgt, provider) {
   const payload = {
     mode: 'translate',
+    provider,
     source: src,
     target: tgt,
     items: batch.map((it) => ({ id: it.id, slide: locLabel(it.loc), segs: it.sendTexts })),
@@ -975,6 +997,7 @@ async function translateBatch(batch, src, tgt) {
         translations: Array.isArray(res.data.translations) ? res.data.translations : [],
         usage: res.data.usage || {},
         glossaryTerms: res.data.glossaryTerms || [],
+        model: res.data.model || '',
       };
     }
     lastErr = new Error(res.data.error || t('translateFailedCode', { code: res.status }));
@@ -1113,7 +1136,9 @@ function checkGlossary(items, results, terms, report) {
 function renderResult(r, scroll) {
   const card = $('resultCard');
   const idml = r.format === 'idml';
-  $('resultSub').textContent = t(idml ? 'resultSubIdml' : 'resultSub', { file: r.fileName, src: langLabel(r.src), tgt: langLabel(r.tgt) });
+  const modelName = r.provider ? `${t(r.provider === 'gpt' ? 'modelGpt' : 'modelClaude')}${r.model ? ' – ' + r.model : ''}` : '';
+  $('resultSub').textContent = t(idml ? 'resultSubIdml' : 'resultSub', { file: r.fileName, src: langLabel(r.src), tgt: langLabel(r.tgt) })
+    + (modelName ? t('viaModel', { model: modelName }) : '');
   $('resultStats').innerHTML = [
     [r.unitCount, t(idml ? 'statPages' : 'statSlides')],
     [r.paraCount, t('statParas')],
@@ -1386,6 +1411,7 @@ function refreshUiLanguage() {
   fillUiLangSelect($('uiLangLogin'));
   fillUiLangSelect($('uiLangApp'));
   fillLangSelects();
+  fillProviderSelect();
   $('loginError').textContent = '';
   if (authRole) {
     $('topbarRole').textContent = authRole === 'admin' ? t('roleAdmin') : t('roleUser');

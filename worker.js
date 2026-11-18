@@ -15,10 +15,16 @@
 //   glossary           -> { languages, rows, fileName, updatedAt, updatedBy }
 //
 // Secrets (npx wrangler secret put ...):
-//   ANTHROPIC_API_KEY  — API-sleutel van console.anthropic.com
+//   ANTHROPIC_API_KEY  — API-sleutel van console.anthropic.com (Claude)
+//   API_OPENAI_PPT     — API-sleutel van platform.openai.com (GPT)
 //   PASSWORD_PEPPER    — willekeurige lange tekst, voor de wachtwoord-hashes
-// Optionele variabele (wrangler.toml [vars]):
-//   CLAUDE_MODEL       — standaard claude-sonnet-4-6
+// Optionele variabelen (wrangler.toml [vars]):
+//   CLAUDE_MODEL            — standaard claude-sonnet-4-6
+//   OPENAI_MODEL            — standaard gpt-5.4
+//   OPENAI_REASONING_EFFORT — optioneel (bv. low/medium); leeg = standaard van het model
+//
+// De gebruiker kiest in de app per vertaling tussen Claude en GPT
+// (body.provider = 'claude' | 'gpt'; zonder keuze: Claude).
 
 // Enkel de eigen webpagina mag de Worker vanuit een browser aanspreken.
 // Ander adres (andere repo, eigen domein, lokaal testen)? Zet de variabele
@@ -26,6 +32,8 @@
 const DEFAULT_ALLOWED_ORIGIN = 'https://winsol-belgie.github.io';
 let ALLOWED_ORIGIN = DEFAULT_ALLOWED_ORIGIN;
 const DEFAULT_MODEL = 'claude-sonnet-4-6';
+const DEFAULT_OPENAI_MODEL = 'gpt-5.4';
+const PROVIDERS = ['claude', 'gpt'];
 
 // Grenzen per aanroep (de frontend splitst grotere presentaties zelf op in
 // meerdere aanroepen). Houdt elke prompt klein en snel, en begrenst de kost.
@@ -67,14 +75,45 @@ const TRANSLATE_TOOL = {
   },
 };
 
-function systemPrompt() {
+// Zelfde uitvoerstructuur als TRANSLATE_TOOL, als "Structured Outputs"-schema
+// voor GPT (strikt: alle velden verplicht, geen extra velden).
+const OPENAI_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'translations',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        translations: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              segs: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['id', 'segs'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['translations'],
+      additionalProperties: false,
+    },
+  },
+};
+
+function systemPrompt(provider) {
   return [
     'You translate the text of a PowerPoint presentation or an InDesign brochure for Winsol, a Belgian manufacturer of sun protection (screens, roller shutters, awnings, pergolas, windows and doors).',
     '',
     'INPUT: a list of items in document order. Each item is ONE paragraph, split into "segs" (text runs). Every run carries its own formatting (bold, colour, underline, hyperlink...).',
     '',
     'OUTPUT RULES — follow strictly:',
-    '1. Return every item id exactly once, through the return_translations tool.',
+    provider === 'gpt'
+      ? '1. Return every item id exactly once, as a JSON object {"translations": [{"id": "...", "segs": ["...", "..."]}]}.'
+      : '1. Return every item id exactly once, through the return_translations tool.',
     '2. Return EXACTLY the same number of segs as the input item. Segment i of the output keeps the formatting of segment i of the input, so put each translated word in the segment that plays the same role (e.g. an underlined word stays in the underlined segment). A segment may become an empty string only when that is unavoidable.',
     '3. Copy unchanged: segments that contain only whitespace, tabs or "\\n"; placeholders of the form ⟦S1⟧, ⟦S2⟧ (they stand for symbols such as arrows and ticks: keep every placeholder exactly once, at the same position relative to the text, e.g. "⟦S1⟧ Wordt bekeken" -> "⟦S1⟧ Being reviewed"); leading and trailing spaces and tabs of every segment; numbers, dates, units, percentages, currency amounts; e-mail addresses and URLs; product names, brand names, model codes and abbreviations (e.g. SO!, Z!P, WinCube, SolarFix, Somfy, QC, R&D, SPOC).',
     '4. Text that is already in the target language, or that is a name/code, is returned unchanged.',
@@ -159,8 +198,15 @@ export default {
 // ============================================================
 
 async function handleTranslate(body, env) {
-  if (!env.ANTHROPIC_API_KEY) {
-    return jsonResponse({ error: 'Geen API-sleutel geconfigureerd (wrangler secret put ANTHROPIC_API_KEY).' }, 500);
+  const provider = body.provider === undefined || body.provider === '' ? 'claude' : String(body.provider);
+  if (!PROVIDERS.includes(provider)) {
+    return jsonResponse({ error: 'Onbekend vertaalmodel.' }, 400);
+  }
+  if (provider === 'claude' && !env.ANTHROPIC_API_KEY) {
+    return jsonResponse({ error: 'Geen API-sleutel voor Claude geconfigureerd (wrangler secret put ANTHROPIC_API_KEY).' }, 500);
+  }
+  if (provider === 'gpt' && !env.API_OPENAI_PPT) {
+    return jsonResponse({ error: 'Geen API-sleutel voor GPT geconfigureerd (wrangler secret put API_OPENAI_PPT).' }, 500);
   }
   const source = String(body.source || '');
   const target = String(body.target || '');
@@ -203,6 +249,35 @@ async function handleTranslate(body, env) {
     JSON.stringify(clean),
   ].join('\n');
 
+  const result = provider === 'gpt'
+    ? await callOpenAI(env, userContent)
+    : await callClaude(env, userContent);
+  if (result.errorResponse) return result.errorResponse;
+
+  return jsonResponse({
+    translations: result.translations,
+    truncated: result.truncated,
+    glossaryTerms: terms,
+    provider,
+    model: result.model,
+    usage: result.usage,
+  });
+}
+
+// Fout van een AI-leverancier omzetten naar een antwoord voor de frontend.
+async function providerError(apiRes) {
+  const retryable = apiRes.status === 429 || apiRes.status === 529 || apiRes.status >= 500;
+  let msg = `AI-fout (${apiRes.status}).`;
+  try {
+    const e = await apiRes.json();
+    if (e && e.error && e.error.message) msg += ' ' + e.error.message;
+  } catch {
+    // geen JSON
+  }
+  return { errorResponse: jsonResponse({ error: msg, retryable }, retryable ? 503 : 502) };
+}
+
+async function callClaude(env, userContent) {
   const model = env.CLAUDE_MODEL || DEFAULT_MODEL;
   let apiRes;
   try {
@@ -217,44 +292,85 @@ async function handleTranslate(body, env) {
         model,
         max_tokens: 16000,
         temperature: 0,
-        system: [{ type: 'text', text: systemPrompt(), cache_control: { type: 'ephemeral' } }],
+        system: [{ type: 'text', text: systemPrompt('claude'), cache_control: { type: 'ephemeral' } }],
         tools: [TRANSLATE_TOOL],
         tool_choice: { type: 'tool', name: TRANSLATE_TOOL.name },
         messages: [{ role: 'user', content: userContent }],
       }),
     });
   } catch (err) {
-    return jsonResponse({ error: 'AI niet bereikbaar: ' + err.message, retryable: true }, 502);
+    return { errorResponse: jsonResponse({ error: 'AI niet bereikbaar: ' + err.message, retryable: true }, 502) };
   }
-
-  if (!apiRes.ok) {
-    const retryable = apiRes.status === 429 || apiRes.status === 529 || apiRes.status >= 500;
-    let msg = `AI-fout (${apiRes.status}).`;
-    try {
-      const e = await apiRes.json();
-      if (e && e.error && e.error.message) msg += ' ' + e.error.message;
-    } catch {
-      // geen JSON
-    }
-    return jsonResponse({ error: msg, retryable }, retryable ? 503 : 502);
-  }
+  if (!apiRes.ok) return providerError(apiRes);
 
   const data = await apiRes.json();
   const toolUse = (data.content || []).find((c) => c.type === 'tool_use');
   const translations = toolUse && toolUse.input && Array.isArray(toolUse.input.translations)
     ? toolUse.input.translations
     : [];
-
-  return jsonResponse({
+  return {
     translations,
     truncated: data.stop_reason === 'max_tokens',
-    glossaryTerms: terms,
+    model,
     usage: {
       inputTokens: data.usage?.input_tokens || 0,
       outputTokens: data.usage?.output_tokens || 0,
       cacheReadTokens: data.usage?.cache_read_input_tokens || 0,
     },
-  });
+  };
+}
+
+// GPT via Chat Completions met Structured Outputs (response_format json_schema).
+// Bewust zonder temperature (nieuwe GPT-modellen weigeren die) en zonder
+// afgedwongen functie-aanroep: het strikte JSON-schema volstaat.
+async function callOpenAI(env, userContent) {
+  const model = env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
+  const payload = {
+    model,
+    max_completion_tokens: 32000,
+    messages: [
+      { role: 'system', content: systemPrompt('gpt') },
+      { role: 'user', content: userContent },
+    ],
+    response_format: OPENAI_FORMAT,
+  };
+  if (env.OPENAI_REASONING_EFFORT) payload.reasoning_effort = env.OPENAI_REASONING_EFFORT;
+
+  let apiRes;
+  try {
+    apiRes = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + env.API_OPENAI_PPT,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    return { errorResponse: jsonResponse({ error: 'AI niet bereikbaar: ' + err.message, retryable: true }, 502) };
+  }
+  if (!apiRes.ok) return providerError(apiRes);
+
+  const data = await apiRes.json();
+  const choice = (data.choices || [])[0] || {};
+  let translations = [];
+  try {
+    const parsed = JSON.parse((choice.message && choice.message.content) || '{}');
+    if (parsed && Array.isArray(parsed.translations)) translations = parsed.translations;
+  } catch {
+    // ongeldige JSON (bv. afgekapt): de frontend probeert die alinea's opnieuw
+  }
+  const cached = data.usage?.prompt_tokens_details?.cached_tokens || 0;
+  return {
+    translations,
+    truncated: choice.finish_reason === 'length',
+    model: data.model || model,
+    usage: {
+      inputTokens: Math.max(0, (data.usage?.prompt_tokens || 0) - cached),
+      outputTokens: data.usage?.completion_tokens || 0,
+      cacheReadTokens: cached,
+    },
+  };
 }
 
 // Zoekt per woordenlijst-rij of de bronterm (of een stam ervan, voor
