@@ -12,7 +12,7 @@
 // URL van de Cloudflare Worker (zie worker.js / README.md).
 const API_URL = 'https://pptx-vertaler.gwenn-vanthournout.workers.dev/';
 
-const MAX_FILE_MB = 30;
+const MAX_FILE_MB = 100;
 // Grens op de hoeveelheid tekst per presentatie: dit bepaalt de AI-kost,
 // niet de bestandsgrootte (afbeeldingen worden nooit verstuurd).
 const MAX_TOTAL_CHARS = 150000;
