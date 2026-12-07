@@ -12,7 +12,7 @@
 // URL van de Cloudflare Worker (zie worker.js / README.md).
 const API_URL = 'https://pptx-vertaler.gwenn-vanthournout.workers.dev/';
 
-const MAX_FILE_MB = 100;
+const MAX_FILE_MB = 200;
 // Grens op de hoeveelheid tekst per presentatie: dit bepaalt de AI-kost,
 // niet de bestandsgrootte (afbeeldingen worden nooit verstuurd).
 const MAX_TOTAL_CHARS = 150000;
@@ -757,6 +757,54 @@ function setProgress(done, total) {
   $('progressFill').style.width = total ? Math.round((done / total) * 100) + '%' : '0%';
 }
 
+// Grote bestanden (afbeeldingen, video) zitten bijna altijd in onderdelen die
+// we niet aanpassen. JSZip neemt zo'n onderdeel bij het inpakken ongewijzigd
+// over, maar enkel als de compressiemethode overeenkomt met die van het
+// origineel; anders wordt alles opnieuw gecomprimeerd (traag, veel geheugen).
+// Daarom leggen we per onderdeel de oorspronkelijke methode vast. Aangepaste
+// XML-onderdelen worden daarna met zip.file() vervangen en gewoon gecomprimeerd.
+const MEDIA_EXT_RE = /\.(jpe?g|png|gif|webp|heic|mp4|m4v|mov|avi|wmv|mp3|m4a|wav|zip|pdf)$/i;
+function preserveZipCompression(zip) {
+  zip.forEach((path, entry) => {
+    if (entry.dir) return;
+    let method = null;
+    try {
+      const magic = entry._data && entry._data.compression && entry._data.compression.magic;
+      if (magic === '\x00\x00') method = 'STORE';
+      else if (magic === '\x08\x00') method = 'DEFLATE';
+    } catch {
+      method = null;
+    }
+    // Interne structuur van JSZip niet beschikbaar: al gecomprimeerde media toch niet opnieuw comprimeren.
+    if (!method && MEDIA_EXT_RE.test(path)) method = 'STORE';
+    if (method) entry.options.compression = method;
+  });
+}
+
+// Geheugenfout (tabblad zonder werkgeheugen) herkennen voor een duidelijke melding.
+// Zip opbouwen als lijst stukken en daar rechtstreeks een Blob van maken.
+// zip.generateAsync({type:'blob'}) plakt eerst alle stukken aan elkaar tot
+// één grote array en kopieert die nog eens: bij grote bestanden meerdere keren
+// de bestandsgrootte aan extra geheugen.
+async function zipToBlob(zip, mimeType, onPercent) {
+  const chunks = [];
+  await new Promise((resolve, reject) => {
+    zip.generateInternalStream({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } })
+      .on('data', (chunk, meta) => {
+        chunks.push(chunk);
+        onPercent(Math.floor((meta && meta.percent) || 0));
+      })
+      .on('error', reject)
+      .on('end', resolve)
+      .resume();
+  });
+  return new Blob(chunks, { type: mimeType });
+}
+
+function isMemoryError(err) {
+  return err instanceof RangeError || /memory|allocation|buffer/i.test(String((err && err.message) || err));
+}
+
 async function runTranslation() {
   if (!currentFile || busy) return;
   const src = sourceLang.value;
@@ -775,6 +823,7 @@ async function runTranslation() {
     setStatus(status, t('unpacking'));
     const isIdml = isIdmlFile(currentFile.name);
     const zip = await JSZip.loadAsync(currentFile);
+    preserveZipCompression(zip);
     const source = isIdml ? await collectIdml(zip) : await collectPptx(zip, includeNotes);
     const { docs, paragraphs } = source;
 
@@ -909,13 +958,16 @@ async function runTranslation() {
       // IDML-eis: "mimetype" blijft het eerste bestand en wordt niet gecomprimeerd.
       zip.file('mimetype', await zip.file('mimetype').async('string'), { compression: 'STORE', createFolders: false });
     }
-    resultBlob = await zip.generateAsync({
-      type: 'blob',
-      compression: 'DEFLATE',
-      compressionOptions: { level: 6 },
-      mimeType: isIdml
-        ? 'application/vnd.adobe.indesign-idml-package'
-        : 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    let lastPackPct = -1;
+    resultBlob = await zipToBlob(zip, isIdml
+      ? 'application/vnd.adobe.indesign-idml-package'
+      : 'application/vnd.openxmlformats-officedocument.presentationml.presentation', (pct) => {
+      // Voortgang tonen: bij grote bestanden duurt het inpakken even.
+      if (pct !== lastPackPct) {
+        lastPackPct = pct;
+        setStatus(status, t('packing') + ' ' + pct + '%');
+        setProgress(pct, 100);
+      }
     });
     resultName = outputName(currentFile.name, src, tgt);
 
@@ -925,7 +977,7 @@ async function runTranslation() {
     renderResult(lastResult, true);
     setStatus(status, t('done'), 'ok');
   } catch (err) {
-    if (!err.authFailure) setStatus(status, err.message || String(err), 'err');
+    if (!err.authFailure) setStatus(status, isMemoryError(err) ? t('outOfMemory') : (err.message || String(err)), 'err');
     $('progressBar').hidden = true;
   } finally {
     busy = false;
